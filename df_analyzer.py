@@ -1,4 +1,5 @@
 import argparse
+import os
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
@@ -13,6 +14,13 @@ process_config = {
     "PAIR": {"l2": "PA", "name": "Pair", "color": colors[2]},
     "PHOT": {"l2": "PH", "name": "Photoelectric", "color": colors[3]},
 }
+
+def filter_signals(df, columns=None):
+    """Filters the DataFrame to only include SIGNAL events with resolvable MC truth."""
+    signal_df = df[(df["l1"] == "SIGNAL") & (df["mc_true"] != "UNKNOWN")]
+
+    return
+
 
 def build_confusion_matrix(df):
     """Rows: true MC process (+ "OTHER"). Columns: predicted L2 label.
@@ -316,6 +324,7 @@ def plot_misclassification_comparison(
 def plot_classification_hist(
     df,
     column,
+    conditions=None,
     output_path=None,
     process="COMP",
     bins=50,
@@ -339,23 +348,32 @@ def plot_classification_hist(
         created_fig = False
 
     events = df[(df["mc_true"] == process) & (df["l1"] == "SIGNAL")]
+
+    # If ulterior conditions were provided, add them
+    if conditions:
+        query_str = " and ".join(conditions)
+        events = events.query(query_str)
+        if events.empty:
+            print("Warning: No data matches the given conditions.")
+            return
+
     comp_events = events[events["l2"] == "CO"]
     pair_events = events[events["l2"] == "PA"]
     phot_events = events[events["l2"] == "PH"]
 
-    ax.hist(comp_events[column], bins=bins, density=True,
+    ax.hist(comp_events[column], bins=bins,
             histtype="stepfilled", color=process_config["COMP"]["color"],
             alpha=0.5, label="Classified as Compton",
             edgecolor=process_config["COMP"]["color"]
         )
     
-    ax.hist(pair_events[column], bins=bins, density=True,
+    ax.hist(pair_events[column], bins=bins,
             histtype="stepfilled", color=process_config["PAIR"]["color"],
             alpha=0.5, label="Classified as Pair",
             edgecolor=process_config["PAIR"]["color"]
         )
     
-    ax.hist(phot_events[column], bins=bins, density=True,
+    ax.hist(phot_events[column], bins=bins,
             histtype="stepfilled", color=process_config["PHOT"]["color"],
             alpha=0.5, label="Classified as Photoelectric",
             edgecolor=process_config["PHOT"]["color"]
@@ -373,13 +391,32 @@ def plot_classification_hist(
     if ylabel is None:
         if log_scale:
             ax.set_yscale("log")
-            ax.set_ylabel("Normalized counts (log scale)", fontsize=11)
+            ax.set_ylabel("Counts (log scale)", fontsize=11)
         else:
-            ax.set_ylabel("Normalized counts", fontsize=11)
+            ax.set_ylabel("Counts", fontsize=11)
     else:
         ax.set_ylabel(ylabel, fontsize=11)
 
     ax.legend(loc="upper right", fontsize=8, frameon=True)
+    if conditions:
+        cond_text = "Conditions:\n" + "\n".join([f"• {c}" for c in conditions])
+    else:
+        cond_text = "All SIGNAL events"
+
+    # Add condition text box below the legend (placed at x=0.95, y=0.68)
+    ax.text(
+        0.98,
+        0.90,
+        cond_text,
+        transform=ax.transAxes,
+        fontsize=8,
+        verticalalignment="top",
+        horizontalalignment="right",
+        bbox=dict(
+            boxstyle="round,pad=0.4", facecolor="white", alpha=0.85, edgecolor="gray"
+        ),
+    )
+
     if created_fig:
         plt.tight_layout()
         plt.savefig(output_path, dpi=300)
@@ -388,6 +425,7 @@ def plot_classification_hist(
 def plot_triple_classification_hist(
     df,
     column,
+    conditions=None,
     output_path=None,
     bins=50,
     title=None,
@@ -409,10 +447,11 @@ def plot_triple_classification_hist(
     plot_classification_hist(
         df,
         column,
+        conditions,
         output_path=None,
         process="COMP",
         bins=bins,
-        title=f"Classification of Compton events, considering {column}",
+        title=f"Compton events, considering {column}",
         xlabel=xlabel,
         log_scale=log_scale,
         ax=ax1
@@ -421,10 +460,11 @@ def plot_triple_classification_hist(
     plot_classification_hist(
         df,
         column,
+        conditions,
         output_path=None,
         process="PAIR",
         bins=bins,
-        title=f"Classification of Pair events, considering {column}",
+        title=f"Pair events, considering {column}",
         xlabel=xlabel,
         ylabel="",
         log_scale=log_scale,
@@ -435,10 +475,11 @@ def plot_triple_classification_hist(
     plot_classification_hist(
         df,
         column,
+        conditions,
         output_path=None,
         process="PHOT",
         bins=bins,
-        title=f"Classification of Photoelectric events, considering {column}",
+        title=f"Photoelectric events, considering {column}",
         xlabel=xlabel,
         ylabel="",
         log_scale=log_scale,
@@ -507,13 +548,58 @@ if __name__ == "__main__":
     #print(f"OK: Compton-Photoelectric misclassification histogram plot saved to: {output_dir}/CoPa_misclassification_Ein.png")
     #plot_misclassification_comparison(df, "Ein", proc1="PAIR", proc2="PHOT", output_path=f"{output_dir}/PaPh_misclassification_Ein.png", bins=range(51), xlabel="Incident Energy [MeV]")
     #print(f"OK: Pair_Photoelectric misclassification histogram plot saved to: {output_dir}/CoPa_misclassification_Ein.png")
-    
-    # Classification type histograms
-    #plot_classification_hist(df, "Ein", output_path=f"{output_dir}/classification_hist_Ein.png", process="COMP", bins=range(51), xlabel="Incident Energy [MeV]", log_scale=False)
-    #print(f"OK: Classification histogram for Compton events saved to: {output_dir}/classification_hist_Ein.png")
-    
-    plot_triple_classification_hist(df, "Ein", output_path=f"{output_dir}/triple_classification_hist_Ein.png", bins=range(51), xlabel="Incident Energy [MeV]", log_scale=False)
-    print(f"OK: Triple classification histogram plot saved to: {output_dir}/triple_classification_hist_Ein.png")
-    print(f"Done! All plots have been saved to: {output_dir}")
 
-    
+    ## Loop for triple classification histograms
+    plot_configs = {
+        "Ein": {
+            "bins": range(51),
+            "xlabel": "Incident Energy [MeV]",
+            "suffix": "Ein",
+        },
+        "E_dep_tot": {
+            "bins": range(51),
+            "xlabel": "Deposited Energy [MeV]",
+            "suffix": "Edep",
+        },
+        "zpos": {
+            "bins": 50,
+            "xlabel": "Z Position [cm]",
+            "suffix": "zpos",
+        },
+        "n_hits_tot": {
+            "bins": range(101),
+            "xlabel": "Total Number of Hits",
+            "suffix": "nhits",
+        },
+    }
+
+    condition_scenarios = {
+        "all_signal": None,
+        "low_energy_cut": ["E_dep_tot < 1"],
+        "low_hits": ["n_hits_tot < 4"],
+    }
+
+    for scenario_name, conditions in condition_scenarios.items():
+        # Create subdirectories per scenario to keep things organized
+        scenario_output_dir = os.path.join(output_dir, scenario_name)
+        os.makedirs(scenario_output_dir, exist_ok=True)
+
+        print(f"\n--- Running scenario: {scenario_name} ---")
+
+        for column, cfg in plot_configs.items():
+            out_path = (
+                f"{scenario_output_dir}/triple_classification_hist_{cfg['suffix']}.png"
+            )
+
+            plot_triple_classification_hist(
+                df=df,
+                column=column,
+                conditions=conditions,
+                output_path=out_path,
+                bins=cfg["bins"],
+                xlabel=cfg["xlabel"],
+                log_scale=True,
+            )
+            print(f"  [OK] Saved: {out_path}")
+
+    print(f"\nDone! All plot scenarios have been generated and saved.")

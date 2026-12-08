@@ -2,11 +2,6 @@ import torch
 import pca
 from pathlib import Path
 
-from lookup_table.probability_lookup import ProbabilityLookup
-
-USE_ENERGY_DEPENDENT_PROBABILITY = True
-csv_file = str(Path(__file__).resolve().parent / "lookup_table" / "compton_pair_probabilities.csv")
-
 class EventClassifierPipeline:
 
     def __init__(
@@ -16,12 +11,9 @@ class EventClassifierPipeline:
         random_forest_path=None, 
         lookup_path=None, 
         three_class=False,
-        energy_probability_lookup_path=csv_file,
-        use_energy_dependent_probability=USE_ENERGY_DEPENDENT_PROBABILITY
     ):
 
         self.three_class = three_class
-        self.use_energy_dependent_probability = use_energy_dependent_probability
 
         # Load PointNet model:
         if three_class:
@@ -44,22 +36,6 @@ class EventClassifierPipeline:
                 self.pca_classifier = None
         else:
             self.pca_classifier = None
-
-        # Load energy-dependent Compton/Pair probability lookup table:
-        self.probability_lookup = None
-        if (
-            not self.three_class
-            and self.use_energy_dependent_probability
-        ):
-            if energy_probability_lookup_path is None:
-                raise ValueError(
-                    "Energy-dependent probability lookup is enabled, but no energy_probability_lookup_path was provided."
-                )
-
-            print(
-                f"Loading energy-dependent Compton/Pair lookup table from {energy_probability_lookup_path}..."
-            )
-            self.probability_lookup = ProbabilityLookup(energy_probability_lookup_path)
 
         # Load PointNet:
         print(f"Loading TorchScript model from {model_traced_path}...")
@@ -139,7 +115,7 @@ class EventClassifierPipeline:
             return "SIGNAL", 1.00
 
     #"L2" Signal classification
-    def type_of_signal(self, event, debug, log_file=None):
+    def type_of_signal(self, event, debug, log_file=None, perfect_classifier=False):
         """Second layer: Checks if the event is a Photoelectric effect.
 
         If not, use PointNet to discriminate the event topology:
@@ -148,20 +124,31 @@ class EventClassifierPipeline:
 
         Returns the classification (str) and the probability (float) of that type.
         """
-
         # Should never enter here, given that the first layer already checks for None events, but just in case.
         if not event:
             if debug and log_file:
                 log_file.write(f"WARNING (L2): Received None event\n")
                 print("WARNING check log.txt")
             return "UN", 1.00
+
         
-        nhits = event.GetNHTs()
-        
+        nhits = event.GetNHTs() 
         # Should never enter here, given that the first layer already checks for 0 hits, but just in case.
         if nhits == 0:
+            if debug and log_file:
+                log_file.write(f"WARNING (L2): Received 0-hit event in L2\n")
+                print("WARNING check log.txt")     
             return "UN", 1.00
 
+        # If perfect classifier is passed, act as an MC buffer
+        if perfect_classifier:
+            if event.GetNIAs() <= 1:
+                if debug and log_file:
+                    log_file.write(f"WARNING (L2): Received Unknown MC type\n")
+                    print("WARNING check log.txt")
+                return "UN", 1.0
+            return str(event.GetIAAt(1).GetProcess().Data()), 1.0
+     
         # 1.Cut for  Photoelectric effect (PHOT), less than 2 hits is likely a photoelectric effect. Return 'PH' with probability 0.50 (uncertain).
         if not nhits > 2:
             return "PH", 0.50  # 'PH' for Photoelectric
@@ -178,9 +165,6 @@ class EventClassifierPipeline:
     def _type_of_signal_binary(self, data_input, event):
         """
         PointNet binary head: single scalar logit -> sigmoid.
-
-        If energy-dependent probabilities are enabled, the PointNet and
-        lookup-table probabilities are combined as independent evidence.
         """
 
         # Run the PointNet model
@@ -188,27 +172,11 @@ class EventClassifierPipeline:
             logits, _ = self.model(data_input)
             prob = torch.sigmoid(logits).item()
 
-        # Return the classification and probability based on the logits alone:
-        if not self.use_energy_dependent_probability:
-            if logits >= 0:
-                return "PA", prob  # 'PA' for Pair Production
-            elif logits < 0:
-                return "CO", 1.0 - prob  # 'CO' for Compton Scattering
-
-        # Combine the two binary probability estimates as independent evidence
-        # using normalized probability products.
-        energy_mev = event.GetTotalEnergyDeposit() / 1000.0
-        p_compton_table, p_pair_table = self.probability_lookup.get_probabilities(energy_mev)
-
-        pair_weight = prob * p_pair_table
-        compton_weight = (1.0 - prob) * p_compton_table
-        weight_sum = pair_weight + compton_weight
-        combined_pair = pair_weight / weight_sum if weight_sum > 0 else 0.5
-        combined_compton = 1.0 - combined_pair
-
-        if combined_pair >= combined_compton:
-            return "PA", combined_pair
-        return "CO", combined_compton
+        # Return the classification and probability based on the logits:
+        if logits >= 0:
+            return "PA", prob  # 'PA' for Pair Production
+        elif logits < 0:
+            return "CO", 1.0 - prob  # 'CO' for Compton Scattering
 
     def _type_of_signal_3class(self, data_input):
         """PointNet 3-class head: 3 logits (Compton, Pair, Photoelectric) -> softmax + argmax."""

@@ -12,7 +12,7 @@ l2, l2_prob                   : layer 2 label ("CO", "PA", "PH") and probability
 Debug mode only (needs MC truth); NaN where not applicable:
 mc_true                       : true first-interaction process, or "UNKNOWN"
 Ein                           : primary energy [MeV]
-zpos                          : z of first interaction
+xpos / ypos / zpos            : x,y,z of first interaction
 n_hits_tot / _tra / _cal      : number of hits (total / tracker / calorimeter)
 E_dep_tot / _tra / _cal       : deposited energy [MeV]
 """
@@ -26,7 +26,7 @@ import pandas as pd
 import ROOT
 from tqdm import tqdm
 
-from EventClassifierPipeline import EventClassifierPipeline, csv_file as DEFAULT_ENERGY_LOOKUP_PATH
+from EventClassifierPipeline import EventClassifierPipeline
 
 KEV_TO_MEV = 1e-3
 TRACKER_ID, CALORIMETER_ID = 1, 2
@@ -85,13 +85,13 @@ def timed(totals, stage):
 # --------------------------------------------------------------------------- #
 # Per-event steps
 # --------------------------------------------------------------------------- #
-def classify_event(event, pipeline, only_acd_veto, debug, log_file):
+def classify_event(event, pipeline, only_acd_veto, debug, log_file, perfect_classifier):
     """Run both classifier layers. L2 only runs for events L1 calls SIGNAL."""
     l1, l1_prob = pipeline.signal_background_classifier(
         event, debug=debug, onlyACDVeto=only_acd_veto, log_file=log_file
     )
     if l1 == "SIGNAL":
-        l2, l2_prob = pipeline.type_of_signal(event, debug=debug, log_file=log_file)
+        l2, l2_prob = pipeline.type_of_signal(event, debug=debug, log_file=log_file, perfect_classifier=perfect_classifier)
     else:
         l2, l2_prob = None, None  # MU / UN events never reach L2
     return {"l1": l1, "l1_prob": l1_prob, "l2": l2, "l2_prob": l2_prob}
@@ -103,14 +103,21 @@ def summarize_hits(hit_data):
         return 0, 0.0
     return hit_data.shape[2], hit_data[0, 3, :].sum().item() * KEV_TO_MEV
 
+def hit_position(event):
+    x = event.GetIAAt(1).GetPosition().X()
+    y = event.GetIAAt(1).GetPosition().Y()
+    z = event.GetIAAt(1).GetPosition().Z()
+    return [x,y,z]
 
 def extract_features(event, pipeline):
     """Features for one event with a known MC process."""
     n_tra, e_tra = summarize_hits(pipeline.extract_hit_data(event, detId=TRACKER_ID))
     n_cal, e_cal = summarize_hits(pipeline.extract_hit_data(event, detId=CALORIMETER_ID))
     return {
-        "Ein": event.GetIAAt(0).GetSecondaryEnergy() * KEV_TO_MEV,
-        "zpos": event.GetIAAt(1).GetPosition().Z(),
+        "Ein": event.GetIAAt(0).GetSecondaryEnergy() * KEV_TO_MEV,   
+        "xpos": hit_position(event)[0],
+        "ypos": hit_position(event)[1],
+        "zpos": hit_position(event)[2],
         "n_hits_tot": n_tra + n_cal,
         "n_hits_tra": n_tra,
         "n_hits_cal": n_cal,
@@ -142,10 +149,10 @@ def log_oddities(event, row, log_file):
 
     if mc_true == "UNKNOWN":
         log_file.write(f"ID {event_id}: GetNIAs() = {event.GetNIAs()} (not > 1) - cannot resolve MC truth\n")
-    elif mc_true not in MC_PROCESSES:
+    elif mc_true not in MC_PROCESSES: # i.e, not COMP, PAIR, PHOT
         log_file.write(f"ID {event_id}: Unrecognized MC process '{mc_true}' classified as {l1} (L1) - {l2} (L2)\n")
 
-    if l1 == "SIGNAL" and l2 not in L2_LABELS:
+    if l1 == "SIGNAL" and l2 not in L2_LABELS: # i.e, not CO, PA, PH
         log_file.write(f"ID {event_id}: SIGNAL event classified as '{l2}' (expected {', '.join(L2_LABELS)})\n")
 
 
@@ -157,15 +164,22 @@ def format_etp_entry(row):
 
     lines = ["SE", f"ID {row['id']}"]
     if "mc_true" in row:
+        lines.append(f"IE {row['Ein']}")
         lines.append(f"MC {row['mc_true']}")
     lines += [f"ET {label}", f"TP {prob:.4f}"]
+    if "mc_true" in row:
+        lines.append(f"X {row['xpos']}")
+        lines.append(f"Y {row['ypos']}")
+        lines.append(f"Z {row['zpos']}")
+        lines.append(f"NTR {row['n_hits_tra']}")
+        lines.append(f"NCA {row['n_hits_cal']}")
     return "\n".join(lines) + "\n"
 
 
 # --------------------------------------------------------------------------- #
 # Per-file loop
 # --------------------------------------------------------------------------- #
-def process_file(path, out_dir, geometry, pipeline, only_acd_veto, debug):
+def process_file(path, out_dir, geometry, pipeline, only_acd_veto, debug, perfect_classifier):
     """Classify every event in one file. Returns a list of per-event row dicts."""
     base_name = strip_sim_suffix(path.name)
     etp_path = out_dir / f"{base_name}.etp"
@@ -197,12 +211,13 @@ def process_file(path, out_dir, geometry, pipeline, only_acd_veto, debug):
                 row = {"id": event.GetID()}
 
                 with timed(timers, "classify"):
-                    row.update(classify_event(event, pipeline, only_acd_veto, debug, log_file))
+                    row.update(classify_event(event, pipeline, only_acd_veto, debug, log_file, perfect_classifier))
 
                 if debug:
                     with timed(timers, "mc_truth"):
                         row.update({"file": base_name})
                         row.update(extract_mc_truth(event, pipeline))
+                        row.update(extract_features(event, pipeline))
                         log_oddities(event, row, log_file)
 
                 with timed(timers, "write"):
@@ -243,8 +258,7 @@ def main(
     lookup_path=None,
     debug=False,
     three_class=False,
-    energy_probability_lookup_path=DEFAULT_ENERGY_LOOKUP_PATH,
-    use_energy_dependent_probability=True,
+    perfect_classifier=False
 ):
     """Classify all events and return a DataFrame with one row per event."""
     megalib_global = init_megalib()  # noqa: F841  (must stay alive while we work)
@@ -264,18 +278,16 @@ def main(
         random_forest_path=random_forest_path,
         lookup_path=lookup_path,
         three_class=three_class,
-        energy_probability_lookup_path=energy_probability_lookup_path,
-        use_energy_dependent_probability=use_energy_dependent_probability,
     )
 
     print("Starting event processing loop...")
     rows = []
     for path in files:
-        rows.extend(process_file(path, out_dir, geometry, pipeline, only_acd_veto, debug))
+        rows.extend(process_file(path, out_dir, geometry, pipeline, only_acd_veto, debug, perfect_classifier))
 
     df = pd.DataFrame(rows)
         
-    df.to_csv(out_dir / "my_data.csv", index=False)
+    df.to_csv(out_dir / "etp_data.csv", index=False)
     return df
 
 
@@ -339,31 +351,22 @@ if __name__ == "__main__":
         help="Enable debug mode to print MC true processes into the output file."
     )
     parser.add_argument(
-        "--energy-probability-lookup",
-        type=str,
-        default=DEFAULT_ENERGY_LOOKUP_PATH,
-        help="CSV lookup table for energy-dependent CO/PA probabilities. "
-             f"Default: {DEFAULT_ENERGY_LOOKUP_PATH}",
-    )
-    parser.add_argument(
-        "--no-energy-dependence",
-        action="store_true",
-        help="Disable energy-dependent CO/PA probability combination for the two-class model.",
-    )
-    parser.add_argument(
         "-3c", "--three-class",
         action="store_true",
         dest="three_class",
         help="Use the 3-class PointNet model (PointNetModels/pointnet3C.py) instead "
              "of the default 2-class model (PointNetModels/pointnet2C.py)."
     )
+    parser.add_argument(
+        "-perf", "--perfect-classifier",
+        action="store_true",
+        dest="perf",
+        help="Passes the MC truth as the event type, essentially replacing the pipeline " 
+             "with a buffer. Used as a 'perfect classifier' that makes no mistakes."
+    )
 
     # Parse the arguments from command line
     args = parser.parse_args()
-
-    use_energy_dependent_probability = (
-        not args.three_class and not args.no_energy_dependence
-    )
 
     DEFAULT_RF_PATH = "./RandomForest/vega_model.skops"
     DEFAULT_MODEL_PATH_2C = "./PointNetModels/test_torch_model_params_2c_nhits2.pth"
@@ -402,6 +405,5 @@ if __name__ == "__main__":
         lookup_path=args.pca,
         debug=args.debug,
         three_class=args.three_class,
-        energy_probability_lookup_path=args.energy_probability_lookup,
-        use_energy_dependent_probability=use_energy_dependent_probability,
+        perfect_classifier=args.perf
     )

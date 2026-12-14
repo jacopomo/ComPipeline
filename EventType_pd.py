@@ -258,7 +258,8 @@ def main(
     lookup_path=None,
     debug=False,
     three_class=False,
-    perfect_classifier=False
+    perfect_classifier=False,
+    save_df=True
 ):
     """Classify all events and return a DataFrame with one row per event."""
     megalib_global = init_megalib()  # noqa: F841  (must stay alive while we work)
@@ -285,10 +286,11 @@ def main(
     for path in files:
         rows.extend(process_file(path, out_dir, geometry, pipeline, only_acd_veto, debug, perfect_classifier))
 
-    df = pd.DataFrame(rows)
-        
-    df.to_csv(out_dir / "etp_data.csv", index=False)
-    return df
+    if save_df:
+        df = pd.DataFrame(rows)
+            
+        df.to_csv(out_dir / "etp_data.csv", index=False)
+        return df
 
 
 # =========================
@@ -364,6 +366,13 @@ if __name__ == "__main__":
         help="Passes the MC truth as the event type, essentially replacing the pipeline " 
              "with a buffer. Used as a 'perfect classifier' that makes no mistakes."
     )
+    parser.add_argument(
+        "--etp-only",
+        action="store_true",
+        dest="no_df",
+        help="Only write the .etp file and skip creating the pandas DataFrame.  " 
+             "Useful for large datasets where the DataFrame would be too big to fit in memory."
+    )
 
     # Parse the arguments from command line
     args = parser.parse_args()
@@ -394,6 +403,8 @@ if __name__ == "__main__":
     if model_path is None:
         model_path = DEFAULT_MODEL_PATH_3C if args.three_class else DEFAULT_MODEL_PATH_2C
 
+    save_df = not args.no_df
+
     # Pass the parsed arguments directly to the main function
     main(
         input_path=args.input, 
@@ -405,5 +416,6 @@ if __name__ == "__main__":
         lookup_path=args.pca,
         debug=args.debug,
         three_class=args.three_class,
-        perfect_classifier=args.perf
+        perfect_classifier=args.perf,
+        save_df=save_df
     )
